@@ -30,6 +30,13 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE,
+        "retest_release": {
+            "weak_peel_n": contract.WEAK_PEEL_N,
+            "tolerance_n": contract.RETEST_TOLERANCE_N,
+            "consistency_threshold": contract.CONSISTENCY_THRESHOLD,
+            "rule": "predicted below weak_peel_n always enters review; batch verdict is "
+                    "decided from initial eligibility and retest consistency",
+        },
     }
 
 

@@ -12,6 +12,13 @@ RESOURCE = 'seal-coupons'
 SAMPLE_FILE = 'seal-coupon-p02.csv'
 MIN_ROWS = 35
 
+# 弱封签阈值：预测剥离力低于该值（牛）的试片一律进入复核清单。
+WEAK_PEEL_N = 11.0
+# 复测与初测实测值的等效容差（牛），含边界。
+RETEST_TOLERANCE_N = 0.5
+# 全批复测一致性比例门槛，达到即判定复测一致。
+CONSISTENCY_THRESHOLD = 0.8
+
 
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, strict=True)

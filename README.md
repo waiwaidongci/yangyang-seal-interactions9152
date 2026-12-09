@@ -14,7 +14,8 @@
 │   │   ├── worker.py          后台进程入口，领取并执行队列中的计算任务
 │   │   ├── domain/            纸盒封签压合组合的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
-│   │   │   ├── algorithm.py   实现多项式交叉项
+│   │   │   ├── algorithm.py   实现多项式交叉项和全批初算预测
+│   │   │   ├── retest.py      复测一致性与联合小试放行范围的系统裁决
 │   │   │   └── fixture.py     生成演示用的合成观测数据
 │   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
 │   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
@@ -55,6 +56,31 @@ curl --fail http://127.0.0.1:18233/api/workflow
 6. 审核员向 `PUT /api/runs/{id}/review` 写入 `approve` 或 `reject` 及说明。
 7. 下游从 `GET /api/runs/{id}/release` 取带输入 SHA-256 的发布清单，并从同前缀的 `release.csv` 获取观测级或特征级交付。
 
+## 复测后的联合小试放行
+
+初算只决定“能否进小试”，复测回执到齐后由系统裁定本批的实际放行范围，车间与质检均不参与拍板。复测基于一次 `succeeded` 的运行（`run_id`）。
+
+1. 分析员分批向 `POST /api/runs/{id}/retest/receipts` 提交复测回执，每枚试片给 `coupon_id` 和复测剥离力 `peel_n`（0–40 N），重复请求复用 `Idempotency-Key`。回执可乱序、可重试。
+2. 同一枚试片以**首次封存**为准：数据库主键 `(run_id, coupon_id)` 配合 `ON CONFLICT DO NOTHING`，后到的同号回执（哪怕数值不同）只在 `duplicate_coupons` 里报出，绝不覆盖已确定的名单，并发重试同样安全。
+3. `GET /api/runs/{id}/retest/progress` 与 `/status` 跟踪覆盖度，列出已收和待收试片。180 枚全部到齐的当次提交即自动出单；审核员也可在全覆盖后调 `POST /api/runs/{id}/retest/adjudicate` 手动裁定，覆盖不全返回 409。
+4. `GET /api/runs/{id}/retest/verdict`（与 `/release` 同内容）给出整批结论、每枚试片的强/弱结论与处置，`/triage` 分页取复核/暂扣名单，`/release.csv` 导出全部 180 行。
+
+裁定规则（阈值见 `domain/contract.py`，可在 `/api/workflow` 的 `retest_release` 查阅）：
+
+- **弱签阈值 11 N**：初算预测 `< 11 N` 的试片一律进复核清单，即使复测转强也不放行；复测实测 `< 11 N` 但预测不弱的暂扣（hold）。恰好等于 11 N 不算弱。
+- **复测容差 0.5 N（含边界）**：`|复测值 − 初测值| ≤ 0.5` 视为该枚一致；整批一致比例 `≥ 0.8` 判定复测一致。
+- **整批结论由两个独立信号组合**：
+
+| 初算可进小试（interaction_gain ≥ 0.05） | 复测一致 | 整批结论 |
+|---|---|---|
+| 是 | 是 | `full_release` 全批放行 |
+| 是 | 否 | `partial_release` 仅放行强且一致的试片 |
+| 否 | 是 | `partial_release` 复测确认的强签可放行，弱签仍复核 |
+| 否 | 否 | `withhold` 整批暂扣，放行范围为空 |
+
+每枚试片都有强/弱结论，并划入 `release`、`review`、`hold` 三类之一，三者互不相交且合计覆盖整批。从复测回执提交到出单在百毫秒量级，远低于 2 秒上限（测试 `test_full_batch_adjudication_under_two_seconds` 守底）。
+
+
 登录请求样例
 
 ```bash
@@ -80,10 +106,11 @@ curl --fail http://127.0.0.1:18233/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛、复测裁决和样本。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；复测链路集中在各层的 `retest` 模块。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束。`003_retest.sql` 建立复测轮次、首封测量和裁决表。角色、作业状态、审核及复测枚举同时见 `backend/src/enums.py`。
+- `backend/tests/` 使用 pytest 覆盖复测领域规则、服务集成、HTTP 链路与边界；运行前需准备可连通的 PostgreSQL 与 Redis，并通过 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 指向它们。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 
